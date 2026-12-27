@@ -29,6 +29,8 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--brass)}
 #left{font-variant-numeric:tabular-nums;font-size:1.2rem;margin-top:6px;min-height:1.5em}
 .rec #phase{color:var(--rec)}.rec #fill{background:var(--rec)}
 .mine #phase{color:var(--mine)}.mine #fill{background:var(--mine)}
+.vol input{flex:1;min-width:0;height:46px;accent-color:var(--brass)}
+#volText{min-width:4em;text-align:right;font-variant-numeric:tabular-nums}
 #ana h2{font-size:1.1rem;margin:0 0 8px}
 #pitch{height:280px}
 .key i{display:inline-block;width:18px;height:4px;border-radius:2px;margin:0 6px 4px 0}
@@ -74,7 +76,9 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
 </section>
 
 <section>
-  <div class="row" style="margin-top:0">
+  <label class="opt vol">Ljudstyrka
+    <input id="vol" type="range" min="0" max="18" step="1" value="6"><span id="volText"></span></label>
+  <div class="row">
     <label class="opt">Lyssna
       <select id="reps"><option value="1">1 gång</option><option value="2" selected>2 gånger</option><option value="3">3 gånger</option><option value="4">4 gånger</option><option value="8">8 gånger</option></select></label>
     <label class="opt">Paus före inspelning
@@ -126,7 +130,21 @@ let ctx, buf, take, takeA = 0, takeB = 0;
 let a = 0, b = 0, pos = 0, v0 = 0, v1 = 1;
 let run = 0, sources = [], stream = null, preview = null, cache = null;
 
-const audio = () => ctx ||= new (window.AudioContext || window.webkitAudioContext)();
+let bus, out, norm = 1;   // norm lyfter svaga filer till full nivå
+function audio() {
+  if (ctx) return ctx;
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  bus = ctx.createGain(); out = ctx.createGain(); out.gain.value = 0.89;
+  const lim = ctx.createDynamicsCompressor();   // håller igen topparna så att förstärkningen inte sprakar
+  lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.002; lim.release.value = 0.15;
+  bus.connect(lim).connect(out).connect(ctx.destination);
+  setVolume(); return ctx;
+}
+function setVolume() {
+  const v = +$('vol').value;
+  $('volText').textContent = v ? `+${v} dB` : 'Normal';
+  if (bus) bus.gain.setTargetAtTime(norm * 10 ** (v / 20), ctx.currentTime, 0.02);
+}
 const fmt = s => Math.floor(s / 60) + ':' + (s % 60).toFixed(2).padStart(5, '0');
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
@@ -202,7 +220,7 @@ function playBuf(buffer, when, offset, dur, gain = 1, loops = 1) {
   if (loops > 1) { s.loop = true; s.loopStart = offset; s.loopEnd = offset + dur; }
   g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(gain, when + f);
   g.gain.setValueAtTime(gain, when + total - f); g.gain.linearRampToValueAtTime(0, when + total);
-  s.connect(g).connect(ctx.destination); s.start(when, offset); s.stop(when + total);
+  s.connect(g).connect(bus); s.start(when, offset); s.stop(when + total);
   sources.push(s); return s;
 }
 function silence() { sources.forEach(s => { try { s.stop(); } catch {} s.disconnect(); }); sources = []; }
@@ -259,7 +277,7 @@ async function compare(id, which = 'both') {
     let gain = 1;
     if ($('match').checked) {
       const want = rms(buf.getChannelData(0), Math.floor(takeA * sr), Math.floor(takeB * sr));
-      gain = Math.min(want / Math.max(rms(d, 0, d.length), 1e-5), 0.95 / Math.max(peak(d), 1e-5), 30);
+      gain = Math.min(want / Math.max(rms(d, 0, d.length), 1e-5), 0.95 / norm / Math.max(peak(d), 1e-5), 30);
     }
     setPhase('Du', 'mine'); playBuf(take, t, 0, take.duration, gain);
     await wait(id, t, take.duration, x => progress(x / take.duration, (take.duration - x).toFixed(1) + ' s kvar'));
@@ -556,7 +574,7 @@ $('file').onchange = async e => {
   stopPreview(); $('msg').textContent = ''; setPhase('Läser in filen');
   try {
     const next = await audio().decodeAudioData(await f.arrayBuffer());
-    buf = next; take = result = null; $('cmp').hidden = $('ana').hidden = true; $('name').textContent = f.name;
+    buf = next; norm = Math.min(20, 0.95 / Math.max(1e-3, ...Array.from({ length: next.numberOfChannels }, (_, c) => peak(next.getChannelData(c))))); setVolume(); take = result = null; $('cmp').hidden = $('ana').hidden = true; $('name').textContent = f.name;
     a = pos = v0 = 0; v1 = buf.duration; b = Math.min(buf.duration, 5);
     lock(false); redraw(); setPhase('Markera A och B'); progress(0);
   } catch {
@@ -577,6 +595,9 @@ $('only1').onclick = () => session(id => compare(id, 'orig'));
 $('only2').onclick = () => session(id => compare(id, 'mine'));
 $('stop').onclick = () => { run++; silence(); closeMic(); lock(false); setPhase('Stoppad'); progress(0); };
 $('names').onchange = showAnalysis;
+try { const v = localStorage.getItem('volym'); if (v !== null) $('vol').value = v; } catch {}
+$('vol').oninput = () => { setVolume(); try { localStorage.setItem('volym', $('vol').value); } catch {} };
+setVolume();
 addEventListener('resize', () => { redraw(); drawTakes(); drawPitch(); });
 </script>
 </body>

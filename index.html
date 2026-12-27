@@ -36,8 +36,9 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--brass)}
 .spec{height:220px;margin:4px 0 10px}
 .key i{display:inline-block;width:18px;height:4px;border-radius:2px;margin:0 6px 4px 0}
 .key span{margin-right:16px}
-#sum{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:12px 0}
-#sum dt{color:var(--dim)}#sum dd{margin:0}
+#sum,#rsum{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:12px 0}
+dt{color:var(--dim)}dd{margin:0}
+#rcv{height:262px}
 table{width:100%;border-collapse:collapse;font-size:.95rem;font-variant-numeric:tabular-nums}
 th{text-align:left;color:var(--dim);font-weight:400}
 th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
@@ -109,7 +110,16 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
 </section>
 
 <section id="ana" hidden>
-  <h2>Tonhöjd och rytm</h2>
+  <div id="rbody" hidden>
+    <h2>Takt och ansatser</h2>
+    <div class="key dim"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
+    <canvas id="rcv" aria-label="Ljudvågorna med ansatser, originalet överst och du underst"></canvas>
+    <p class="dim">Varje streck är en ansats eller ett tonbyte. Raka gröna streck emellan betyder att du är i takt. Plus betyder sen och minus tidig, i millisekunder. Grå streck saknar motsvarighet.</p>
+    <dl id="rsum"></dl>
+    <label class="opt vol">Känslighet<input id="sens" type="range" min="2" max="12" step="1" value="5" aria-label="Känslighet för ansatser"></label>
+    <p class="dim">Dra åt vänster om ansatser missas, åt höger om det blir för många.</p>
+  </div>
+  <h2>Tonhöjd</h2>
   <p id="anote" class="dim"></p>
   <div id="abody">
     <div class="key dim"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
@@ -596,27 +606,147 @@ function matchNotes(o, m) {
   return { score: best.score, rows: best.rows, hit: f.hit, tr: best.tr, tempo: f.ok ? 1 / f.slope : null, off: median(f.hit.map(r => r[1].t - r[0].t)) };
 }
 
+/* ---------- Takt: ansatser direkt ur ljudvågens styrka ---------- */
+const EH = 0.005;
+function attacks(buffer, t0, t1, T) {
+  const { x, sr } = mono(buffer, t0, t1), n = Math.floor(x.length / (EH * sr)), W = Math.round(0.01 * sr), env = new Float32Array(n), L = new Float32Array(n);
+  for (let f = 0; f < n; f++) {
+    const c = Math.round((f + 0.5) * EH * sr); let e = 0;
+    for (let i = Math.max(0, c - W); i < Math.min(x.length, c + W); i++) e += x[i] * x[i];
+    env[f] = Math.sqrt(e / W / 2); L[f] = 20 * Math.log10(env[f] + 1e-6);
+  }
+  const gate = Math.max(-62, [...L].sort((p, q) => p - q)[Math.floor(n * 0.97)] - 26), out = [];
+  let low = gate - T, lowF = 0, last = -99;
+  for (let f = 0; f < n; f++) {
+    const v = Math.max(L[f], gate - T);
+    if (f - last < 12) { if (v >= low) { low = v; lowF = f; } continue; }   // låt ansatsen nå sin topp
+    if (v <= low) { low = v; lowF = f; continue; }
+    if (v < low + T || v < gate) continue;
+    let top = 0; for (let j = f; j < Math.min(n, f + 16); j++) top = Math.max(top, env[j]);
+    let j = lowF; while (j < f + 16 && env[j] < (env[lowF] + top) / 2) j++;
+    out.push({ t: (j + 0.5) * EH, f: j }); last = f; low = v; lowF = f;
+  }
+  out.forEach((a, i) => {   // tonen slutar när styrkan fallit tydligt, senast vid nästa ansats
+    const stop = i + 1 < out.length ? out[i + 1].f : n; let hi = -99, j = a.f;
+    for (; j < stop; j++) { hi = Math.max(hi, L[j]); if (j > a.f + 6 && L[j] < Math.max(hi - 14, gate)) break; }
+    a.end = j * EH;
+  });
+  return out;
+}
+function alignTimes(o, m, off, slope) {
+  const R = o.length, C = m.length, D = Array.from({ length: R + 1 }, () => new Float64Array(C + 1));
+  const cost = (i, j) => Math.min(1.3, Math.abs(m[j].t - off - o[i].t * slope) / 0.15);
+  for (let i = 0; i <= R; i++) for (let j = 0; j <= C; j++)
+    D[i][j] = !i || !j ? (i + j) * 0.6 : Math.min(D[i - 1][j - 1] + cost(i - 1, j - 1), D[i - 1][j] + 0.6, D[i][j - 1] + 0.6);
+  const hit = []; let i = R, j = C;
+  while (i && j) {
+    if (D[i][j] === D[i - 1][j - 1] + cost(i - 1, j - 1)) hit.unshift([o[--i], m[--j]]);
+    else if (D[i][j] === D[i - 1][j] + 0.6) i--; else j--;
+  }
+  return { hit, score: D[R][C] };
+}
+function rhythm(o, m, hint) {
+  if (!o.length || !m.length) return { o, m, hit: [], off: hint || 0, tempo: null };
+  let best = null;
+  for (const x of o.slice(0, 12)) for (const y of m.slice(0, 12)) for (const s of [1, 0.93, 1.07, 0.86, 1.15]) {
+    const off = y.t - x.t * s; if (Math.abs(off) > 2) continue;
+    const r = alignTimes(o, m, off, s); r.score += (hint === undefined ? Math.abs(off) * 0.4 : Math.abs(y.t - x.t - hint) * 1.5) + Math.abs(1 - s) * 4;
+    if (!best || r.score < best.score) best = r;
+  }
+  if (!best || !best.hit.length) return { o, m, hit: [], off: hint || 0, tempo: null };
+  const slope = h => { const sl = []; for (let i = 0; i < h.length; i++) for (let j = i + 1; j < h.length; j++) { const d = h[j][0].t - h[i][0].t; if (d > 0.4) sl.push((h[j][1].t - h[i][1].t) / d); } return h.length >= 3 && sl.length >= 2 ? median(sl) : null; };
+  const s = slope(best.hit);
+  if (s) { const c = median(best.hit.map(h => h[1].t - h[0].t * s)), b = alignTimes(o, m, c, s); if (b.hit.length >= best.hit.length) best = b; }
+  let s2 = slope(best.hit);
+  if (s2) {   // visa bara tempo om ansatserna verkligen följer en jämn takt
+    const c = median(best.hit.map(h => h[1].t - h[0].t * s2)), miss = median(best.hit.map(h => Math.abs(h[1].t - h[0].t * s2 - c)));
+    if (miss > 0.045 || best.hit.length < Math.min(o.length, m.length) * 0.5) s2 = null;
+  }
+  return { o, m, hit: best.hit, off: median(best.hit.map(h => h[1].t - h[0].t)), tempo: s2 && 1 / s2 };
+}
+// Flyttar tonernas början till närmaste ansats i ljudvågen, och delar upprepade toner där en ny ansats syns
+function snap(notes, at, split) {
+  const out = [];
+  for (const n of notes) {
+    const near = at.reduce((b, a) => Math.abs(a.t - n.t) < Math.abs((b ? b.t : 1e9) - n.t) ? a : b, null);
+    let cur = { ...n, t: near && Math.abs(near.t - n.t) < 0.07 ? near.t : n.t };
+    if (split) for (const a of at) if (a.t > cur.t + 0.08 && a.t < n.end - 0.06) { out.push({ ...cur, end: a.t }); cur = { ...cur, t: a.t }; }
+    out.push(cur);
+  }
+  return out;
+}
+// Bundna toner och ansatser som döljs av komp syns inte i ljudvågen, så där används tonbytet
+function withChanges(at, notes) {
+  const out = at.map(a => ({ ...a }));
+  for (const n of notes) if (!at.some(a => Math.abs(a.t - n.t) < 0.08)) out.push({ t: n.t, end: n.end });
+  out.sort((p, q) => p.t - q.t);
+  out.forEach((a, i) => { if (out[i + 1]) a.end = Math.min(a.end, out[i + 1].t); });
+  return out;
+}
+const lateCol = ms => Math.abs(ms) <= 40 ? '#8fd6a0' : Math.abs(ms) <= 90 ? '#f0cf7a' : '#ff9d8c';
+function showRhythm() {
+  const r = result.rh; $('rbody').hidden = !r; if (!r) return;
+  const late = r.hit.map(([o, m]) => (m.t - o.t - r.off) * 1000), lines = [], tp = r.tempo && Math.round((r.tempo - 1) * 100);
+  lines.push(['Tempo', !r.tempo ? 'För osäkert för att mäta' : Math.abs(tp) < 3 ? 'Samma som originalet' : `${Math.abs(tp)} % ${tp > 0 ? 'snabbare' : 'långsammare'}`]);
+  lines.push(['Toner', `${r.o.length} i originalet, ${r.m.length} hos dig`]);
+  if (late.length > 1) lines.push(['I tid', `${late.filter(v => Math.abs(v) <= 40).length} av ${late.length} som gick att para ihop`]);
+  if (r.hit.length) { const io = Math.round((r.hit[0][1].t - r.hit[0][0].t) * 100) * 10; lines.push(['Insats', `${Math.abs(io)} ms ${io >= 0 ? 'efter' : 'före'}, inklusive enhetens fördröjning`]); }
+  fillList('rsum', lines); drawRhythm();
+}
+function drawRhythm() {
+  const r = result?.rh; if (!r) return;
+  const cv = $('rcv'), q = devicePixelRatio || 1, w = cv.width = Math.max(1, cv.clientWidth * q), h = cv.height = Math.max(1, cv.clientHeight * q), g = cv.getContext('2d');
+  const len = takeB - takeA, wh = 104 * q, y2 = h - wh, X = t => t / len * w;
+  const wave = (b, t0, y, color) => {
+    const d = b.getChannelData(0), sr = b.sampleRate, per = len * sr / w, st = Math.max(1, Math.floor(per / 60)), pk = new Float32Array(w); let top = 0.001;
+    for (let x = 0; x < w; x++) { for (let i = Math.max(0, Math.floor(t0 * sr + x * per)), e = Math.min(d.length, t0 * sr + (x + 1) * per); i < e; i += st) pk[x] = Math.max(pk[x], Math.abs(d[i])); top = Math.max(top, pk[x]); }
+    g.fillStyle = color; for (let x = 0; x < w; x++) { const v = pk[x] / top * wh * 0.92; g.fillRect(x, y + (wh - v) / 2, 1, Math.max(1, v)); }
+  };
+  const spans = (l, dt, y, c) => { g.fillStyle = c; for (const a of l) g.fillRect(X(a.t - dt), y, Math.max(1, X(a.end - a.t)), wh); };
+  spans(r.o, 0, 0, 'rgba(227,176,75,.16)'); spans(r.m, r.off, y2, 'rgba(111,195,178,.16)');
+  wave(buf, takeA, 0, '#a8843c'); wave(take, r.off, y2, '#4f8f83');
+  const mark = (t, y, c) => { g.fillStyle = c; g.fillRect(X(t) - q, y, 2 * q, wh); };
+  const os = new Set(r.hit.map(p => p[0])), ms = new Set(r.hit.map(p => p[1]));
+  for (const a of r.o) if (!os.has(a)) mark(a.t, 0, '#7c8792');
+  for (const a of r.m) if (!ms.has(a)) mark(a.t - r.off, y2, '#7c8792');
+  g.font = `${12 * q}px system-ui`; g.textBaseline = 'middle'; g.textAlign = 'center'; let used = -1e9;
+  for (const [o, m] of r.hit) {
+    const d = Math.round((m.t - o.t - r.off) * 100) * 10, c = lateCol(d), a = X(o.t), b = X(m.t - r.off);
+    mark(o.t, 0, '#fff'); mark(m.t - r.off, y2, c);
+    g.strokeStyle = c; g.lineWidth = 2 * q; g.beginPath(); g.moveTo(a, wh); g.lineTo(b, y2); g.stroke();
+    if (Math.abs(d) <= 40) continue;
+    const s = (d > 0 ? '+' : '−') + Math.abs(d), tw = g.measureText(s).width + 6 * q, x = clamp((a + b) / 2, tw / 2, w - tw / 2);
+    if (x - tw / 2 < used) continue; used = x + tw / 2;
+    g.fillStyle = '#10141a'; g.fillRect(x - tw / 2, (wh + y2) / 2 - 8 * q, tw, 16 * q); g.fillStyle = c; g.fillText(s, x, (wh + y2) / 2);
+  }
+}
+function fillList(id, lines) { $(id).replaceChildren(...lines.flatMap(([k, v]) => { const a = document.createElement('dt'), b = document.createElement('dd'); a.textContent = k; b.textContent = v; return [a, b]; })); }
+
 let result = null;
 function analyse() {
   result = null;
   if (takeB - takeA > 45) { result = { note: 'Analysen klarar fraser upp till 45 sekunder. Välj ett kortare A–B.' }; return showAnalysis(); }
-  const sp = spectrum(buf, takeA, takeB), sp2 = spectrum(take, 0, take.duration), m = track(take, 0, take.duration), mn = toNotes(m);
-  let o = melody(sp), on = toNotes(o), r = null; const src = $('src').value, mix = src === 'mix' || src === 'auto' && o.share < 0.9;
+  const sp = spectrum(buf, takeA, takeB), sp2 = spectrum(take, 0, take.duration), m = track(take, 0, take.duration), T = +$('sens').value;
+  const oa = attacks(buf, takeA, takeB, T), ma = attacks(take, 0, take.duration, T), mn = snap(toNotes(m), ma, true);
+  let o = melody(sp), on = snap(toNotes(o), oa, false), r = null; const src = $('src').value, mix = src === 'mix' || src === 'auto' && o.share < 0.9;
   if (mix && mn.length) {
     // Leta melodin i ungefär det omfång du själv spelade, även en oktav upp eller ner
     const lo = Math.min(...mn.map(n => n.p)) - 4, hi = Math.max(...mn.map(n => n.p)) + 4;
     r = matchNotes(on, mn);
     // Övertoner lurar lätt upp melodin en oktav, så annan oktav måste passa tydligt bättre
     for (const t of [0, 12, -12]) {
-      const o2 = melody(sp, [lo + t, hi + t]), on2 = toNotes(o2), r2 = on2.length ? matchNotes(on2, mn) : null;
+      const o2 = melody(sp, [lo + t, hi + t]), on2 = snap(toNotes(o2), oa, false), r2 = on2.length ? matchNotes(on2, mn) : null;
       if (r2 && (!r || r2.score < r.score - (t ? 2 : 0))) { r = r2; o = o2; on = on2; }
     }
-  } else if (!mix) { o = track(buf, takeA, takeB); on = toNotes(o); r = matchNotes(on, mn); }
+  } else if (!mix) { o = track(buf, takeA, takeB); on = snap(toNotes(o), oa, true); r = matchNotes(on, mn); }
   if (!on.length) result = { note: 'Hittar ingen tydlig melodi i originalet.' };
   else if (!mn.length) result = { note: 'Hittar inga tydliga toner i din inspelning.' };
   else if (!r) result = { note: 'Kunde inte para ihop dina toner med originalets.' };
   else result = { ...r, o, m, on, mn, note: mix ? 'Flera instrument i originalet. Appen följer den tydligaste melodin i ungefär ditt tonomfång. Kontrollera i bilden längre ner att linjen följer trumpeten.' : '' };
-  Object.assign(result, { sp, sp2, om: o, mm: m });
+  // Takten mäts på ljudvågen; tonhöjden används bara som stöd för var frasen börjar
+  const rh = rhythm(withChanges(oa, on), withChanges(ma, mn), r && r.hit.length >= 3 ? r.off : undefined);
+  if (rh.hit.length >= 3 && result.rows) result.off = rh.off;
+  Object.assign(result, { sp, sp2, om: o, mm: m, rh });
   showAnalysis();
 }
 
@@ -627,19 +757,13 @@ const sign = (v, u) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + ' ' + 
 function showAnalysis() {
   $('ana').hidden = !result; if (!result) return;
   const r = result, full = !!r.rows;
-  $('anote').textContent = r.note; $('abody').hidden = !full; $('sbody').hidden = !r.sp; drawSpectra(); if (!full) return;
+  $('anote').textContent = r.note; $('abody').hidden = !full; $('sbody').hidden = !r.sp; drawSpectra(); showRhythm(); if (!full) return;
   const cents = r.hit.map(([o, m]) => (m.p - o.p - r.tr) * 100), right = cents.filter(c => Math.abs(c) < 60);
-  const late = r.hit.map(([o, m]) => (m.t - o.t - r.off) * 1000);
-  const tune = Math.round(median(right)), spread = Math.round(late.reduce((s, v) => s + Math.abs(v), 0) / late.length);
+  const tune = Math.round(median(right));
   const lines = [['Rätt toner', `${right.length} av ${r.on.length}`]];
   if (right.length) lines.push(['Intonation', Math.abs(tune) < 5 ? 'Samma som originalet' : `${Math.abs(tune)} cent ${tune > 0 ? 'högre' : 'lägre'} än originalet`]);
   if (r.tr) lines.push(['Tonläge', `${Math.abs(r.tr)} halvtoner ${r.tr > 0 ? 'högre' : 'lägre'} än originalet`]);
-  const tp = r.tempo && Math.round((r.tempo - 1) * 100);
-  lines.push(['Tempo', r.tempo === null ? 'För få toner för att mäta' : Math.abs(tp) < 3 ? 'Samma som originalet' : `${Math.abs(tp)} % ${tp > 0 ? 'snabbare' : 'långsammare'}`]);
-  if (late.length > 1) lines.push(['Rytm', `I snitt ${spread} ms från originalet`]);
-  const io = Math.round((r.hit[0][1].t - r.hit[0][0].t) * 100) * 10;
-  lines.push(['Insats', `${Math.abs(io)} ms ${io >= 0 ? 'efter' : 'före'}, inklusive enhetens fördröjning`]);
-  $('sum').replaceChildren(...lines.flatMap(([k, v]) => { const a = document.createElement('dt'), b = document.createElement('dd'); a.textContent = k; b.textContent = v; return [a, b]; }));
+  fillList('sum', lines);
   $('tones').replaceChildren(...r.rows.map(([o, m]) => {
     const row = document.createElement('tr'), cell = (t, c) => { const d = document.createElement('td'); d.textContent = t; if (c) d.className = c; row.append(d); };
     cell(o ? toneName(o.p) : '–'); cell(m ? toneName(m.p) : '–');
@@ -742,11 +866,13 @@ $('only1').onclick = () => session(id => compare(id, 'orig'));
 $('only2').onclick = () => session(id => compare(id, 'mine'));
 $('stop').onclick = () => { run++; silence(); closeMic(); lock(false); setPhase('Stoppad'); progress(0); };
 $('names').onchange = showAnalysis;
+try { const v = localStorage.getItem('ansats'); if (v !== null) $('sens').value = v; } catch {}
+$('sens').onchange = () => { try { localStorage.setItem('ansats', $('sens').value); } catch {} if (take && !busy()) analyse(); };
 $('src').onchange = () => { if (take && !busy()) analyse(); };
 try { const v = localStorage.getItem('volym'); if (v !== null) $('vol').value = v; } catch {}
 $('vol').oninput = () => { setVolume(); try { localStorage.setItem('volym', $('vol').value); } catch {} };
 setVolume();
-addEventListener('resize', () => { redraw(); drawTakes(); drawPitch(); drawSpectra(); });
+addEventListener('resize', () => { redraw(); drawTakes(); drawPitch(); drawSpectra(); drawRhythm(); });
 </script>
 </body>
 </html>

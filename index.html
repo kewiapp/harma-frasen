@@ -181,7 +181,7 @@ function playBuf(buffer, when, offset, dur, gain = 1, loops = 1) {
   sources.push(s); return s;
 }
 function silence() { sources.forEach(s => { try { s.stop(); } catch {} s.disconnect(); }); sources = []; }
-function closeMic() { stream?.getTracks().forEach(t => t.stop()); stream = null; }
+function closeMic() { stream?.getTracks().forEach(t => t.stop()); stream = null; audioMode('playback'); }
 
 async function startPreview() {
   silence(); await audio().resume();
@@ -259,20 +259,51 @@ async function session(job) {
   }
 }
 
-async function practice(id) {
-  if (!navigator.mediaDevices?.getUserMedia) throw new Error('Webbläsaren släpper inte fram mikrofonen här. Öppna filen i Chrome eller Edge på datorn, eller lägg sidan på en https-adress.');
-  setPhase('Tillåt mikrofonen');
+// Telefoner sänker ofta uppspelningen medan mikrofonen är öppen (samtalsläge).
+// Därför är den bara öppen under själva inspelningen.
+function audioMode(type) { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {} }
+async function openMic(id) {
   let s;
+  audioMode('play-and-record');
   try {
     s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   } catch (e) {
+    audioMode('playback');
     throw new Error(e.name === 'NotFoundError' ? 'Hittar ingen mikrofon.' : 'Fick inte tillgång till mikrofonen. Tillåt den i webbläsaren och försök igen.');
   }
-  if (id !== run) { s.getTracks().forEach(t => t.stop()); throw 'stop'; }
-  stream = s;
+  if (id !== run) { s.getTracks().forEach(t => t.stop()); audioMode('playback'); throw 'stop'; }
+  return stream = s;
+}
+let micOk = false;
+async function askMic(id) {
+  if (micOk) return;
+  try { micOk = (await navigator.permissions.query({ name: 'microphone' })).state === 'granted'; } catch {}
+  if (micOk) return;
+  setPhase('Tillåt mikrofonen');
+  await openMic(id); closeMic(); micOk = true;
+  await ctx.resume();
+  await wait(id, ctx.currentTime, 0.5, () => {});   // låt telefonen gå tillbaka till vanlig ljudnivå
+}
 
+async function practice(id) {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('Webbläsaren släpper inte fram mikrofonen här. Öppna filen i Chrome eller Edge på datorn, eller lägg sidan på en https-adress.');
+  await askMic(id);
   const A = a, B = b, len = B - A, reps = +$('reps').value, gap = +$('pause').value;
-  const t0 = ctx.currentTime + 0.15, tRec = t0 + len * reps + gap, want = Math.ceil((len + TAIL) * ctx.sampleRate);
+
+  const t0 = ctx.currentTime + 0.15;
+  playBuf(buf, t0, A, len, 1, reps);
+  let shown = 0;
+  await wait(id, t0, len * reps, x => {
+    const i = Math.min(reps, Math.floor(x / len) + 1), p = x - (i - 1) * len;
+    if (i !== shown) setPhase(`Lyssna ${shown = i} av ${reps}`);
+    progress(p / len, (len - p).toFixed(1) + ' s kvar'); pos = A + p; draw();
+  });
+
+  setPhase('Gör dig redo'); progress(1);
+  const s = await openMic(id);
+  await ctx.resume();
+  const now = ctx.currentTime, tRec = Math.max(t0 + len * reps + gap, now + 0.2), left = tRec - now;
+  const want = Math.ceil((len + TAIL) * ctx.sampleRate);
   const data = new Float32Array(want); let n = 0;
   const mic = ctx.createMediaStreamSource(s), tap = ctx.createScriptProcessor(2048, 1, 1);
   tap.onaudioprocess = e => {
@@ -284,17 +315,7 @@ async function practice(id) {
   };
   mic.connect(tap).connect(ctx.destination);
   try {
-    playBuf(buf, t0, A, len, 1, reps);
-    let shown = 0;
-    await wait(id, t0, len * reps, x => {
-      const i = Math.min(reps, Math.floor(x / len) + 1), p = x - (i - 1) * len;
-      if (i !== shown) setPhase(`Lyssna ${shown = i} av ${reps}`);
-      progress(p / len, (len - p).toFixed(1) + ' s kvar'); pos = A + p; draw();
-    });
-    if (gap) {
-      setPhase('Gör dig redo');
-      await wait(id, tRec - gap, gap, x => progress(1 - x / gap, 'Spela om ' + Math.max(1, Math.ceil(gap - x))));
-    }
+    await wait(id, now, left, x => progress(1 - x / left, gap ? 'Spela om ' + Math.max(1, Math.ceil(left - x)) : ''));
     setPhase('Spela!', 'rec');
     await wait(id, tRec, len, x => { progress(x / len, (len - x).toFixed(1) + ' s kvar'); pos = A + x; draw(); });
     setPhase('Bearbetar');
@@ -307,6 +328,8 @@ async function practice(id) {
   takeA = A; takeB = B;
   $('cmp').hidden = false; drawTakes();
   if (peak(data) < 0.003) $('msg').textContent = 'Inspelningen är nästan tyst. Kontrollera att rätt mikrofon är vald.';
+  await ctx.resume();
+  await wait(id, ctx.currentTime, 0.5, () => {});   // låt telefonen gå tillbaka till vanlig ljudnivå
   await compare(id);
 }
 function drawTakes() {

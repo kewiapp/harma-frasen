@@ -29,6 +29,17 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--brass)}
 #left{font-variant-numeric:tabular-nums;font-size:1.2rem;margin-top:6px;min-height:1.5em}
 .rec #phase{color:var(--rec)}.rec #fill{background:var(--rec)}
 .mine #phase{color:var(--mine)}.mine #fill{background:var(--mine)}
+#ana h2{font-size:1.1rem;margin:0 0 8px}
+#pitch{height:280px}
+.key i{display:inline-block;width:18px;height:4px;border-radius:2px;margin:0 6px 4px 0}
+.key span{margin-right:16px}
+#sum{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:12px 0}
+#sum dt{color:var(--dim)}#sum dd{margin:0}
+table{width:100%;border-collapse:collapse;font-size:.95rem;font-variant-numeric:tabular-nums}
+th{text-align:left;color:var(--dim);font-weight:400}
+th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
+.good{color:#8fd6a0}.near{color:#f0cf7a}.bad{color:#ff9d8c}
+#anote:empty{display:none}
 #msg{color:#ffb3a6}
 #msg:empty{display:none}
 </style>
@@ -89,6 +100,20 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--brass)}
     <button id="both">Jämför igen</button>
     <button id="only1">Bara originalet</button>
     <button id="only2">Bara jag</button>
+  </div>
+</section>
+
+<section id="ana" hidden>
+  <h2>Tonhöjd och rytm</h2>
+  <p id="anote" class="dim"></p>
+  <div id="abody">
+    <div class="key dim"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
+    <canvas id="pitch" aria-label="Tonhöjd och rytm för originalet och din inspelning"></canvas>
+    <p class="dim">Din kurva är flyttad i sidled så att fraserna ligger så nära varandra som möjligt.</p>
+    <dl id="sum"></dl>
+    <label class="opt">Tonnamn
+      <select id="names"><option value="0">Klingande</option><option value="2">Som B-trumpet</option></select></label>
+    <table style="margin-top:12px"><thead><tr><th>Original</th><th>Du</th><th>Tonhöjd</th><th>Rytm</th></tr></thead><tbody id="tones"></tbody></table>
   </div>
 </section>
 </main>
@@ -327,6 +352,8 @@ async function practice(id) {
   take = ctx.createBuffer(1, want, ctx.sampleRate); take.copyToChannel(data, 0);
   takeA = A; takeB = B;
   $('cmp').hidden = false; drawTakes();
+  await wait(id, ctx.currentTime, 0.05, () => {});
+  try { analyse(); } catch (e) { console.error(e); result = { note: 'Analysen misslyckades den här gången.' }; showAnalysis(); }
   if (peak(data) < 0.003) $('msg').textContent = 'Inspelningen är nästan tyst. Kontrollera att rätt mikrofon är vald.';
   await ctx.resume();
   await wait(id, ctx.currentTime, 0.5, () => {});   // låt telefonen gå tillbaka till vanlig ljudnivå
@@ -338,13 +365,198 @@ function drawTakes() {
   paint($('w2'), take, 0, take.duration, '#6fc3b2');
 }
 
+/* ---------- Analys av tonhöjd och rytm ---------- */
+const HOP = 0.01;
+const median = v => { if (!v.length) return 0; const s = [...v].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+// Tonhöjd (YIN) och styrka var 10:e ms
+function track(buffer, t0, t1) {
+  const sr0 = buffer.sampleRate, k = Math.max(1, Math.round(sr0 / 24000)), sr = sr0 / k;
+  const i0 = Math.floor(t0 * sr0), len = Math.floor((Math.min(t1, buffer.duration) - t0) * sr), x = new Float32Array(len);
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < len; i++) for (let q = 0; q < k; q++) x[i] += (d[i0 + i * k + q] || 0) / k / buffer.numberOfChannels;
+  }
+  const W = Math.round(sr * 0.025), L = Math.ceil(sr / 140), lo = Math.floor(sr / 1700), n = Math.max(0, Math.floor((len - W - L) / (HOP * sr)));
+  const midi = new Float32Array(n).fill(NaN), db = new Float32Array(n), dd = new Float32Array(L + 1);
+  for (let f = 0; f < n; f++) {
+    const s = Math.round(f * HOP * sr); let e = 0;
+    for (let i = s; i < s + W; i++) e += x[i] * x[i];
+    db[f] = 10 * Math.log10(e / W + 1e-10);
+  }
+  const gate = Math.max(-66, [...db].sort((p, q) => p - q)[Math.floor(n * 0.95)] - 26);
+  for (let f = 0; f < n; f++) {
+    if (db[f] < gate) continue;
+    const s = Math.round(f * HOP * sr); let sum = 0, best = -1, bv = 1; dd[0] = 1;
+    for (let t = 1; t <= L; t++) {
+      let e = 0;
+      for (let i = s; i < s + W; i++) { const z = x[i] - x[i + t]; e += z * z; }
+      sum += e; dd[t] = sum ? e * t / sum : 1;
+    }
+    for (let t = lo; t < L; t++) {
+      if (dd[t] < 0.15) { while (t + 1 < L && dd[t + 1] < dd[t]) t++; best = t; bv = dd[t]; break; }
+      if (dd[t] < bv) { bv = dd[t]; best = t; }
+    }
+    if (best < 1 || bv > 0.3) continue;
+    const p = dd[best - 1], q = dd[best], r = dd[best + 1], den = p - 2 * q + r;
+    midi[f] = 69 + 12 * Math.log2(sr / (best + (den > 0 ? (p - r) / 2 / den : 0)) / 440);
+  }
+  // Tar bort enstaka felhopp
+  const smooth = midi.map((m, f) => isNaN(m) ? m : median([...midi.subarray(Math.max(0, f - 2), f + 3)].filter(z => !isNaN(z))));
+  let loud = 0, voiced = 0;
+  for (let f = 0; f < n; f++) if (db[f] >= gate) { loud++; if (!isNaN(midi[f])) voiced++; }
+  return { midi: smooth, db, clear: loud ? voiced / loud : 0 };
+}
+
+// Delar upp kurvan i toner: paus, nytt tonsteg eller ny ansats ger ny ton
+function toNotes({ midi, db }) {
+  const out = []; let s = -1, lag = 0, gap = 0, off = 0, hi = -99, lowV = 99, lowF = 0;
+  const end = e => {
+    if (s >= 0 && e - s >= 6) {
+      const skip = Math.min(4, Math.floor((e - s) * 0.25)), v = [...midi.subarray(s + skip, Math.max(s + skip + 1, e - 2))].filter(z => !isNaN(z));
+      if (v.length >= 3) out.push({ t: s * HOP + lag, end: e * HOP, p: median(v) });
+    }
+    s = -1;
+  };
+  // Mätfönstret ser ansatsen lite i förväg, olika mycket för styrka och tonhöjd
+  const begin = (f, l = 0.01) => { s = f; lag = l; gap = off = 0; hi = db[f]; lowV = 99; };
+  for (let f = 0; f < midi.length; f++) {
+    if (isNaN(midi[f])) { if (s >= 0 && ++gap >= 4) end(f - gap + 1); continue; }
+    if (s < 0) { begin(f); continue; }
+    gap = 0;
+    const ref = median([...midi.subarray(Math.max(s, f - off - 15), Math.max(s + 1, f - off))].filter(z => !isNaN(z)));
+    off = Math.abs(midi[f] - ref) > 0.6 ? off + 1 : 0;
+    if (off >= 4) { const b = f - off + 1; end(b); begin(b); continue; }
+    if (db[f] > hi) { hi = db[f]; lowV = 99; }
+    lowV = Math.min(lowV, db[f]); if (db[f] < lowV + 3) lowF = f;   // sista svaga stället före ansatsen
+    if (f - s > 6 && hi - lowV > 5 && db[f] - lowV > 5) { const b = lowF; end(b); begin(b, 0.025); hi = db[f]; }
+  }
+  end(midi.length);
+  return out;
+}
+
+// Parar ihop tonerna även om du kom in sent, höll annat tempo eller missade någon
+function pair(o, m, off, tr, slope) {
+  const R = o.length, C = m.length, D = Array.from({ length: R + 1 }, () => new Float64Array(C + 1));
+  const cost = (i, j) => Math.min(1.5, Math.abs(m[j].p - o[i].p - tr) * 0.7) + Math.min(1.5, Math.abs(m[j].t - off - o[i].t * slope) / 0.25);
+  for (let i = 0; i <= R; i++) for (let j = 0; j <= C; j++) {
+    if (!i || !j) { D[i][j] = i + j; continue; }
+    D[i][j] = Math.min(D[i - 1][j - 1] + cost(i - 1, j - 1), D[i - 1][j] + 1, D[i][j - 1] + 1);
+  }
+  const rows = []; let i = R, j = C;
+  while (i || j) {
+    if (i && j && D[i][j] === D[i - 1][j - 1] + cost(i - 1, j - 1)) rows.unshift([o[--i], m[--j]]);
+    else if (i && D[i][j] === D[i - 1][j] + 1) rows.unshift([o[--i], null]);
+    else rows.unshift([null, m[--j]]);
+  }
+  return { rows, score: D[R][C] };
+}
+function matchNotes(o, m) {
+  let best = null;
+  for (const x of o.slice(0, 10)) for (const y of m.slice(0, 10)) {
+    const tr = Math.round(y.p - x.p), off = y.t - x.t;
+    if (Math.abs(tr) > 24 || Math.abs(off) > 2) continue;
+    const r = pair(o, m, off, tr, 1); r.score += (tr ? tr % 12 ? 0.6 : 0.3 : 0) + Math.abs(off) * 0.2;
+    if (!best || r.score < best.score) best = { ...r, tr, off };
+  }
+  if (!best) return null;
+  const fit = rows => {
+    const h = rows.filter(r => r[0] && r[1]), sl = [];
+    for (let i = 0; i < h.length; i++) for (let j = i + 1; j < h.length; j++) { const d = h[j][0].t - h[i][0].t; if (d > 0.4) sl.push((h[j][1].t - h[i][1].t) / d); }
+    const ok = h.length >= 3 && sl.length >= 2, slope = ok ? Math.min(1.6, Math.max(0.6, median(sl))) : 1;
+    return { hit: h, ok, slope, c: median(h.map(r => r[1].t - r[0].t * slope)) };
+  };
+  let f = fit(best.rows);
+  if (f.ok) { best.rows = pair(o, m, f.c, best.tr, f.slope).rows; f = fit(best.rows); }
+  if (!f.hit.length) return null;
+  return { rows: best.rows, hit: f.hit, tr: best.tr, tempo: f.ok ? 1 / f.slope : null, off: median(f.hit.map(r => r[1].t - r[0].t)) };
+}
+
+let result = null;
+function analyse() {
+  result = null;
+  if (takeB - takeA > 45) { result = { note: 'Analysen klarar fraser upp till 45 sekunder. Välj ett kortare A–B.' }; return showAnalysis(); }
+  const o = track(buf, takeA, takeB), m = track(take, 0, take.duration), on = toNotes(o), mn = toNotes(m), r = matchNotes(on, mn);
+  if (!on.length) result = { note: 'Hittar inga tydliga toner i originalet. Det händer lätt när flera instrument spelar samtidigt.' };
+  else if (!mn.length) result = { note: 'Hittar inga tydliga toner i din inspelning.' };
+  else if (!r) result = { note: 'Kunde inte para ihop dina toner med originalets.' };
+  else result = { ...r, o, m, on, mn, note: o.clear < 0.6 ? 'Originalet innehåller troligen flera instrument, så dess tonhöjd är osäker.' : '' };
+  showAnalysis();
+}
+
+const NAMES = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'H'];
+const toneName = p => { const n = Math.round(p) + +$('names').value; return NAMES[((n % 12) + 12) % 12] + (Math.floor(n / 12) - 1); };
+const sign = (v, u) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + ' ' + u;
+
+function showAnalysis() {
+  $('ana').hidden = !result; if (!result) return;
+  const r = result, full = !!r.rows;
+  $('anote').textContent = r.note; $('abody').hidden = !full; if (!full) return;
+  const cents = r.hit.map(([o, m]) => (m.p - o.p - r.tr) * 100), right = cents.filter(c => Math.abs(c) < 60);
+  const late = r.hit.map(([o, m]) => (m.t - o.t - r.off) * 1000);
+  const tune = Math.round(median(right)), spread = Math.round(late.reduce((s, v) => s + Math.abs(v), 0) / late.length);
+  const lines = [['Rätt toner', `${right.length} av ${r.on.length}`]];
+  if (right.length) lines.push(['Intonation', Math.abs(tune) < 5 ? 'Samma som originalet' : `${Math.abs(tune)} cent ${tune > 0 ? 'högre' : 'lägre'} än originalet`]);
+  if (r.tr) lines.push(['Tonläge', `${Math.abs(r.tr)} halvtoner ${r.tr > 0 ? 'högre' : 'lägre'} än originalet`]);
+  const tp = r.tempo && Math.round((r.tempo - 1) * 100);
+  lines.push(['Tempo', r.tempo === null ? 'För få toner för att mäta' : Math.abs(tp) < 3 ? 'Samma som originalet' : `${Math.abs(tp)} % ${tp > 0 ? 'snabbare' : 'långsammare'}`]);
+  if (late.length > 1) lines.push(['Rytm', `I snitt ${spread} ms från originalet`]);
+  const io = Math.round((r.hit[0][1].t - r.hit[0][0].t) * 100) * 10;
+  lines.push(['Insats', `${Math.abs(io)} ms ${io >= 0 ? 'efter' : 'före'}, inklusive enhetens fördröjning`]);
+  $('sum').replaceChildren(...lines.flatMap(([k, v]) => { const a = document.createElement('dt'), b = document.createElement('dd'); a.textContent = k; b.textContent = v; return [a, b]; }));
+  $('tones').replaceChildren(...r.rows.map(([o, m]) => {
+    const row = document.createElement('tr'), cell = (t, c) => { const d = document.createElement('td'); d.textContent = t; if (c) d.className = c; row.append(d); };
+    cell(o ? toneName(o.p) : '–'); cell(m ? toneName(m.p) : '–');
+    if (!o || !m) { cell(o ? 'Saknas' : 'Extra ton', 'bad'); cell(''); return row; }
+    const c = Math.round((m.p - o.p - r.tr) * 100), l = Math.round((m.t - o.t - r.off) * 100) * 10;
+    if (Math.abs(c) >= 60) cell('Annan ton', 'bad');
+    else cell(sign(c, 'cent') + (Math.abs(c) <= 15 ? '' : c > 0 ? ', högt' : ', lågt'), Math.abs(c) <= 15 ? 'good' : Math.abs(c) <= 30 ? 'near' : 'bad');
+    cell(Math.abs(l) <= 40 ? 'I tid' : `${Math.abs(l)} ms ${l > 0 ? 'sen' : 'tidig'}`, Math.abs(l) <= 40 ? 'good' : Math.abs(l) <= 90 ? 'near' : 'bad');
+    return row;
+  }));
+  drawPitch();
+}
+
+// Tonhöjdskurvor överst, tonernas början och längd underst
+function drawPitch() {
+  if (!result?.rows) return;
+  const r = result, cv = $('pitch'), q = devicePixelRatio || 1, w = cv.width = Math.max(1, cv.clientWidth * q), h = cv.height = Math.max(1, cv.clientHeight * q), g = cv.getContext('2d');
+  const all = [...r.on.map(n => n.p), ...r.mn.map(n => n.p - r.tr)], lo = Math.floor(Math.min(...all)) - 1.5, hi = Math.ceil(Math.max(...all)) + 1.5;
+  const left = 40 * q, lane = 62 * q, ph = h - lane, len = takeB - takeA, t0 = Math.min(0, r.mn[0].t - r.off), t1 = Math.max(len, r.mn.at(-1).end - r.off);
+  const X = t => left + (t - t0) / (t1 - t0) * (w - left - 4 * q), Y = p => ph - (p - lo) / (hi - lo) * ph;
+  g.font = `${12 * q}px system-ui`; g.textBaseline = 'middle';
+  const step = Math.max(1, Math.ceil((hi - lo) * 15 * q / ph));
+  for (let p = Math.ceil(lo); p <= hi; p++) {
+    if ((p - Math.ceil(lo)) % step) continue;
+    g.strokeStyle = '#27303a'; g.lineWidth = q; g.beginPath(); g.moveTo(left, Y(p)); g.lineTo(w, Y(p)); g.stroke();
+    if (Y(p) > 8 * q && Y(p) < ph - 6 * q) { g.fillStyle = '#a9b2bb'; g.fillText(toneName(p), 4 * q, Y(p)); }
+  }
+  const curve = (tr, dt, dp, color) => {
+    g.strokeStyle = color; g.lineWidth = 2.5 * q; g.lineJoin = 'round'; g.beginPath(); let up = true, last = 0;
+    tr.midi.forEach((m, f) => {
+      const p = m - dp, t = f * HOP - dt;
+      if (isNaN(m) || p < lo || p > hi || t > t1) { up = true; return; }
+      if (up || Math.abs(p - last) > 3) g.moveTo(X(t), Y(p)); else g.lineTo(X(t), Y(p));
+      up = false; last = p;
+    });
+    g.stroke();
+  };
+  curve(r.o, 0, 0, '#e3b04b'); curve(r.m, r.off, r.tr, '#6fc3b2');
+  const y1 = ph + 10 * q, y2 = ph + 38 * q, bh = 16 * q;
+  const bars = (ns, dt, y, c) => { for (const n of ns) { const x = X(n.t - dt); g.globalAlpha = 0.4; g.fillStyle = c; g.fillRect(x, y, Math.max(3 * q, X(n.end - dt) - x - 2 * q), bh); g.globalAlpha = 1; g.fillRect(x, y, 3 * q, bh); } };
+  bars(r.on, 0, y1, '#e3b04b'); bars(r.mn, r.off, y2, '#6fc3b2');
+  g.strokeStyle = '#a9b2bb'; g.lineWidth = q;
+  for (const [o, m] of r.hit) { g.beginPath(); g.moveTo(X(o.t) + q, y1 + bh); g.lineTo(X(m.t - r.off) + q, y2); g.stroke(); }
+  g.fillStyle = '#a9b2bb'; g.fillText('Orig.', 4 * q, y1 + bh / 2); g.fillText('Du', 4 * q, y2 + bh / 2);
+}
+
 /* ---------- Knappar ---------- */
 $('file').onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
   stopPreview(); $('msg').textContent = ''; setPhase('Läser in filen');
   try {
     const next = await audio().decodeAudioData(await f.arrayBuffer());
-    buf = next; take = null; $('cmp').hidden = true; $('name').textContent = f.name;
+    buf = next; take = result = null; $('cmp').hidden = $('ana').hidden = true; $('name').textContent = f.name;
     a = pos = v0 = 0; v1 = buf.duration; b = Math.min(buf.duration, 5);
     lock(false); redraw(); setPhase('Markera A och B'); progress(0);
   } catch {
@@ -364,7 +576,8 @@ $('both').onclick = () => session(id => compare(id));
 $('only1').onclick = () => session(id => compare(id, 'orig'));
 $('only2').onclick = () => session(id => compare(id, 'mine'));
 $('stop').onclick = () => { run++; silence(); closeMic(); lock(false); setPhase('Stoppad'); progress(0); };
-addEventListener('resize', () => { redraw(); drawTakes(); });
+$('names').onchange = showAnalysis;
+addEventListener('resize', () => { redraw(); drawTakes(); drawPitch(); });
 </script>
 </body>
 </html>

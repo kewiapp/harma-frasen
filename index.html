@@ -39,6 +39,8 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--brass)}
 #sum,#rsum{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:12px 0}
 dt{color:var(--dim)}dd{margin:0}
 #rcv{height:262px}
+#ana.solo #rcv{height:104px}
+#ana.solo .duo,#ana:not(.solo) .uno{display:none}
 table{width:100%;border-collapse:collapse;font-size:.95rem;font-variant-numeric:tabular-nums}
 th{text-align:left;color:var(--dim);font-weight:400}
 th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
@@ -74,6 +76,7 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
     <button data-n="b" data-d="0.05" disabled>B +</button>
     <span id="times" class="dim"></span>
   </div>
+  <div class="row"><button id="anaBtn" disabled>Analysera originalet</button></div>
   <p class="dim">Tryck i ljudvågen för att flytta spelpunkten. Dra i A och B för att flytta dem.</p>
 </section>
 
@@ -112,9 +115,10 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
 <section id="ana" hidden>
   <div id="rbody" hidden>
     <h2>Takt och ansatser</h2>
-    <div class="key dim"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
+    <div class="key dim duo"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
     <canvas id="rcv" aria-label="Ljudvågorna med ansatser, originalet överst och du underst"></canvas>
-    <p class="dim">Varje streck är en ansats eller ett tonbyte. Raka gröna streck emellan betyder att du är i takt. Plus betyder sen och minus tidig, i millisekunder. Grå streck saknar motsvarighet.</p>
+    <p class="dim uno">Varje streck är en ansats eller ett tonbyte. Det skuggade fältet visar hur länge tonen varar.</p>
+    <p class="dim duo">Varje streck är en ansats eller ett tonbyte. Raka gröna streck emellan betyder att du är i takt. Plus betyder sen och minus tidig, i millisekunder. Grå streck saknar motsvarighet.</p>
     <dl id="rsum"></dl>
     <label class="opt vol">Känslighet<input id="sens" type="range" min="2" max="12" step="1" value="5" aria-label="Känslighet för ansatser"></label>
     <p class="dim">Dra åt vänster om ansatser missas, åt höger om det blir för många.</p>
@@ -122,13 +126,13 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
   <h2>Tonhöjd</h2>
   <p id="anote" class="dim"></p>
   <div id="abody">
-    <div class="key dim"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
+    <div class="key dim duo"><span><i style="background:var(--brass)"></i>Originalet</span><span><i style="background:var(--mine)"></i>Du</span></div>
     <canvas id="pitch" aria-label="Tonhöjd och rytm för originalet och din inspelning"></canvas>
-    <p class="dim">Din kurva är flyttad i sidled så att fraserna ligger så nära varandra som möjligt.</p>
-    <dl id="sum"></dl>
+    <p class="dim duo">Din kurva är flyttad i sidled så att fraserna ligger så nära varandra som möjligt.</p>
+    <dl id="sum" class="duo"></dl>
     <label class="opt">Tonnamn
       <select id="names"><option value="0">Klingande</option><option value="2">Som B-trumpet</option></select></label>
-    <table style="margin-top:12px"><thead><tr><th>Original</th><th>Du</th><th>Tonhöjd</th><th>Rytm</th></tr></thead><tbody id="tones"></tbody></table>
+    <table style="margin-top:12px"><thead><tr id="thead"></tr></thead><tbody id="tones"></tbody></table>
   </div>
   <label class="opt" style="margin-top:14px">Originalet innehåller
     <select id="src"><option value="auto">Avgör själv</option><option value="solo">Bara trumpet</option><option value="mix">Flera instrument</option></select></label>
@@ -136,7 +140,7 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
     <h2 style="margin-top:18px">Allt ljud</h2>
     <p class="dim">Ljusare betyder starkare. Linjen är melodin som analysen följer, och strecken ovanför den är övertoner som ger klangen.</p>
     <div class="dim">Originalet</div><canvas id="s1" class="spec" aria-label="Spektrum för originalet"></canvas>
-    <div class="dim">Du</div><canvas id="s2" class="spec" aria-label="Spektrum för din inspelning"></canvas>
+    <div class="dim duo">Du</div><canvas id="s2" class="spec duo" aria-label="Spektrum för din inspelning"></canvas>
   </div>
 </section>
 </main>
@@ -686,6 +690,7 @@ function withChanges(at, notes) {
 const lateCol = ms => Math.abs(ms) <= 40 ? '#8fd6a0' : Math.abs(ms) <= 90 ? '#f0cf7a' : '#ff9d8c';
 function showRhythm() {
   const r = result.rh; $('rbody').hidden = !r; if (!r) return;
+  if (result.solo) { fillList('rsum', [['Toner', String(r.o.length)]]); return drawRhythm(); }
   const late = r.hit.map(([o, m]) => (m.t - o.t - r.off) * 1000), lines = [], tp = r.tempo && Math.round((r.tempo - 1) * 100);
   lines.push(['Tempo', !r.tempo ? 'För osäkert för att mäta' : Math.abs(tp) < 3 ? 'Samma som originalet' : `${Math.abs(tp)} % ${tp > 0 ? 'snabbare' : 'långsammare'}`]);
   lines.push(['Toner', `${r.o.length} i originalet, ${r.m.length} hos dig`]);
@@ -704,10 +709,10 @@ function drawRhythm() {
   };
   const spans = (l, dt, y, c) => { g.fillStyle = c; for (const a of l) g.fillRect(X(a.t - dt), y, Math.max(1, X(a.end - a.t)), wh); };
   spans(r.o, 0, 0, 'rgba(227,176,75,.16)'); spans(r.m, r.off, y2, 'rgba(111,195,178,.16)');
-  wave(buf, takeA, 0, '#a8843c'); wave(take, r.off, y2, '#4f8f83');
+  wave(buf, takeA, 0, '#a8843c'); if (!result.solo) wave(take, r.off, y2, '#4f8f83');
   const mark = (t, y, c) => { g.fillStyle = c; g.fillRect(X(t) - q, y, 2 * q, wh); };
   const os = new Set(r.hit.map(p => p[0])), ms = new Set(r.hit.map(p => p[1]));
-  for (const a of r.o) if (!os.has(a)) mark(a.t, 0, '#7c8792');
+  for (const a of r.o) if (!os.has(a)) mark(a.t, 0, result.solo ? '#fff' : '#7c8792');
   for (const a of r.m) if (!ms.has(a)) mark(a.t - r.off, y2, '#7c8792');
   g.font = `${12 * q}px system-ui`; g.textBaseline = 'middle'; g.textAlign = 'center'; let used = -1e9;
   for (const [o, m] of r.hit) {
@@ -750,14 +755,41 @@ function analyse() {
   showAnalysis();
 }
 
+// Bara originalet, utan att man behöver spela in först
+function analyseOrig() {
+  if (take && (a !== takeA || b !== takeB)) { take = null; $('cmp').hidden = true; }   // inspelningen hörde till en annan fras
+  if (take) return analyse();
+  takeA = a; takeB = b;
+  if (b - a > 45) { result = { solo: true, note: 'Analysen klarar fraser upp till 45 sekunder. Välj ett kortare A–B.' }; return showAnalysis(); }
+  const sp = spectrum(buf, a, b), oa = attacks(buf, a, b, +$('sens').value), src = $('src').value;
+  let o = melody(sp); const mix = src === 'mix' || src === 'auto' && o.share < 0.9;
+  if (!mix) o = track(buf, a, b);
+  const on = snap(toNotes(o), oa, !mix);
+  result = { solo: true, sp, om: o, o, on, mn: [], hit: [], rows: on.length ? on.map(n => [n, null]) : null, off: 0, tr: 0,
+    rh: { o: withChanges(oa, on), m: [], hit: [], off: 0, tempo: null },
+    note: !on.length ? 'Hittar ingen tydlig melodi i originalet.' : mix ? 'Flera instrument i originalet. Appen följer den tydligaste melodin. Kontrollera i bilden längre ner att linjen följer trumpeten.' : '' };
+  showAnalysis();
+}
+const again = () => { if (busy() || !result) return; if (take) analyse(); else analyseOrig(); };
+
 const NAMES = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'H'];
 const toneName = p => { const n = Math.round(p) + +$('names').value; return NAMES[((n % 12) + 12) % 12] + (Math.floor(n / 12) - 1); };
 const sign = (v, u) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + ' ' + u;
 
 function showAnalysis() {
   $('ana').hidden = !result; if (!result) return;
+  $('ana').classList.toggle('solo', !!result.solo);
   const r = result, full = !!r.rows;
   $('anote').textContent = r.note; $('abody').hidden = !full; $('sbody').hidden = !r.sp; drawSpectra(); showRhythm(); if (!full) return;
+  $('thead').replaceChildren(...(r.solo ? ['Ton', 'Börjar', 'Längd'] : ['Original', 'Du', 'Tonhöjd', 'Rytm']).map(t => { const h = document.createElement('th'); h.textContent = t; return h; }));
+  if (r.solo) {
+    $('tones').replaceChildren(...r.on.map(n => {
+      const row = document.createElement('tr'), sec = v => v.toFixed(2).replace('.', ',') + ' s';
+      for (const t of [toneName(n.p), sec(n.t), sec(n.end - n.t)]) { const d = document.createElement('td'); d.textContent = t; row.append(d); }
+      return row;
+    }));
+    return drawPitch();
+  }
   const cents = r.hit.map(([o, m]) => (m.p - o.p - r.tr) * 100), right = cents.filter(c => Math.abs(c) < 60);
   const tune = Math.round(median(right));
   const lines = [['Rätt toner', `${right.length} av ${r.on.length}`]];
@@ -782,6 +814,7 @@ function drawSpectra() {
   if (!result?.sp) return;
   const r = result, off = r.off || 0, len = takeB - takeA;
   for (const [id, sp, tr, dt, col] of [['s1', r.sp, r.om, 0, '#e3b04b'], ['s2', r.sp2, r.mm, off, '#6fc3b2']]) {
+    if (!sp) continue;
     const cv = $(id), q = devicePixelRatio || 1, w = cv.width = Math.max(1, cv.clientWidth * q), h = cv.height = Math.max(1, cv.clientHeight * q), g = cv.getContext('2d');
     const left = 40 * q, X = t => left + t / len * (w - left), Y = p => h - (p - SLO) / (SHI - SLO) * h;
     if (sp.n) {
@@ -811,7 +844,7 @@ function drawPitch() {
   if (!result?.rows) return;
   const r = result, cv = $('pitch'), q = devicePixelRatio || 1, w = cv.width = Math.max(1, cv.clientWidth * q), h = cv.height = Math.max(1, cv.clientHeight * q), g = cv.getContext('2d');
   const all = [...r.on.map(n => n.p), ...r.mn.map(n => n.p - r.tr)], lo = Math.floor(Math.min(...all)) - 1.5, hi = Math.ceil(Math.max(...all)) + 1.5;
-  const left = 40 * q, lane = 62 * q, ph = h - lane, len = takeB - takeA, t0 = Math.min(0, r.mn[0].t - r.off), t1 = Math.max(len, r.mn.at(-1).end - r.off);
+  const left = 40 * q, lane = (r.solo ? 34 : 62) * q, ph = h - lane, len = takeB - takeA, t0 = r.solo ? 0 : Math.min(0, r.mn[0].t - r.off), t1 = r.solo ? len : Math.max(len, r.mn.at(-1).end - r.off);
   const X = t => left + (t - t0) / (t1 - t0) * (w - left - 4 * q), Y = p => ph - (p - lo) / (hi - lo) * ph;
   g.font = `${12 * q}px system-ui`; g.textBaseline = 'middle';
   const step = Math.max(1, Math.ceil((hi - lo) * 15 * q / ph));
@@ -830,13 +863,13 @@ function drawPitch() {
     });
     g.stroke();
   };
-  curve(r.o, 0, 0, '#e3b04b'); curve(r.m, r.off, r.tr, '#6fc3b2');
+  curve(r.o, 0, 0, '#e3b04b'); if (!r.solo) curve(r.m, r.off, r.tr, '#6fc3b2');
   const y1 = ph + 10 * q, y2 = ph + 38 * q, bh = 16 * q;
   const bars = (ns, dt, y, c) => { for (const n of ns) { const x = X(n.t - dt); g.globalAlpha = 0.4; g.fillStyle = c; g.fillRect(x, y, Math.max(3 * q, X(n.end - dt) - x - 2 * q), bh); g.globalAlpha = 1; g.fillRect(x, y, 3 * q, bh); } };
   bars(r.on, 0, y1, '#e3b04b'); bars(r.mn, r.off, y2, '#6fc3b2');
   g.strokeStyle = '#a9b2bb'; g.lineWidth = q;
   for (const [o, m] of r.hit) { g.beginPath(); g.moveTo(X(o.t) + q, y1 + bh); g.lineTo(X(m.t - r.off) + q, y2); g.stroke(); }
-  g.fillStyle = '#a9b2bb'; g.fillText('Orig.', 4 * q, y1 + bh / 2); g.fillText('Du', 4 * q, y2 + bh / 2);
+  g.fillStyle = '#a9b2bb'; g.fillText('Orig.', 4 * q, y1 + bh / 2); if (!r.solo) g.fillText('Du', 4 * q, y2 + bh / 2);
 }
 
 /* ---------- Knappar ---------- */
@@ -860,6 +893,14 @@ $('setB').onclick = () => setMark('b', pos);
 document.querySelectorAll('[data-n]').forEach(x => x.onclick = () => setMark(x.dataset.n, (x.dataset.n === 'a' ? a : b) + +x.dataset.d));
 $('zoom').onclick = () => { const m = (b - a) * 0.25; v0 = Math.max(0, a - m); v1 = Math.min(buf.duration, b + m); redraw(); };
 $('full').onclick = () => { v0 = 0; v1 = buf.duration; redraw(); };
+$('anaBtn').onclick = () => {
+  if (busy()) return;
+  stopPreview(); setPhase('Analyserar');
+  setTimeout(() => {
+    try { analyseOrig(); setPhase('Originalet analyserat'); } catch (e) { console.error(e); result = { solo: true, note: 'Analysen misslyckades den här gången.' }; showAnalysis(); setPhase('Markera A och B'); }
+    $('ana').scrollIntoView({ behavior: 'smooth' });
+  }, 50);
+};
 $('go').onclick = () => session(practice);
 $('both').onclick = () => session(id => compare(id));
 $('only1').onclick = () => session(id => compare(id, 'orig'));
@@ -867,8 +908,8 @@ $('only2').onclick = () => session(id => compare(id, 'mine'));
 $('stop').onclick = () => { run++; silence(); closeMic(); lock(false); setPhase('Stoppad'); progress(0); };
 $('names').onchange = showAnalysis;
 try { const v = localStorage.getItem('ansats'); if (v !== null) $('sens').value = v; } catch {}
-$('sens').onchange = () => { try { localStorage.setItem('ansats', $('sens').value); } catch {} if (take && !busy()) analyse(); };
-$('src').onchange = () => { if (take && !busy()) analyse(); };
+$('sens').onchange = () => { try { localStorage.setItem('ansats', $('sens').value); } catch {} again(); };
+$('src').onchange = () => { again(); };
 try { const v = localStorage.getItem('volym'); if (v !== null) $('vol').value = v; } catch {}
 $('vol').oninput = () => { setVolume(); try { localStorage.setItem('volym', $('vol').value); } catch {} };
 setVolume();

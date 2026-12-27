@@ -33,6 +33,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--brass)}
 #volText{min-width:4em;text-align:right;font-variant-numeric:tabular-nums}
 #ana h2{font-size:1.1rem;margin:0 0 8px}
 #pitch{height:280px}
+.spec{height:220px;margin:4px 0 10px}
 .key i{display:inline-block;width:18px;height:4px;border-radius:2px;margin:0 6px 4px 0}
 .key span{margin-right:16px}
 #sum{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:12px 0}
@@ -118,6 +119,14 @@ th,td{padding:6px 6px 6px 0;border-top:1px solid var(--line)}
     <label class="opt">Tonnamn
       <select id="names"><option value="0">Klingande</option><option value="2">Som B-trumpet</option></select></label>
     <table style="margin-top:12px"><thead><tr><th>Original</th><th>Du</th><th>Tonhöjd</th><th>Rytm</th></tr></thead><tbody id="tones"></tbody></table>
+  </div>
+  <label class="opt" style="margin-top:14px">Originalet innehåller
+    <select id="src"><option value="auto">Avgör själv</option><option value="solo">Bara trumpet</option><option value="mix">Flera instrument</option></select></label>
+  <div id="sbody" hidden>
+    <h2 style="margin-top:18px">Allt ljud</h2>
+    <p class="dim">Ljusare betyder starkare. Linjen är melodin som analysen följer, och strecken ovanför den är övertoner som ger klangen.</p>
+    <div class="dim">Originalet</div><canvas id="s1" class="spec" aria-label="Spektrum för originalet"></canvas>
+    <div class="dim">Du</div><canvas id="s2" class="spec" aria-label="Spektrum för din inspelning"></canvas>
   </div>
 </section>
 </main>
@@ -387,14 +396,111 @@ function drawTakes() {
 const HOP = 0.01;
 const median = v => { if (!v.length) return 0; const s = [...v].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 
-// Tonhöjd (YIN) och styrka var 10:e ms
-function track(buffer, t0, t1) {
-  const sr0 = buffer.sampleRate, k = Math.max(1, Math.round(sr0 / 24000)), sr = sr0 / k;
-  const i0 = Math.floor(t0 * sr0), len = Math.floor((Math.min(t1, buffer.duration) - t0) * sr), x = new Float32Array(len);
+/* ---------- Spektral analys: hittar melodin även när flera instrument spelar ---------- */
+const FN = 2048, BIN = 0.2, PLO = 52, NB = 200;   // melodi söks från E3 till G6 i steg om 20 cent
+function mono(buffer, t0, t1) {
+  const sr0 = buffer.sampleRate, k = Math.max(1, Math.round(sr0 / 24000)), sr = sr0 / k, i0 = Math.floor(t0 * sr0);
+  const len = Math.max(0, Math.floor((Math.min(t1, buffer.duration) - t0) * sr)), x = new Float32Array(len);
   for (let c = 0; c < buffer.numberOfChannels; c++) {
     const d = buffer.getChannelData(c);
     for (let i = 0; i < len; i++) for (let q = 0; q < k; q++) x[i] += (d[i0 + i * k + q] || 0) / k / buffer.numberOfChannels;
   }
+  return { x, sr };
+}
+const COS = new Float32Array(FN / 2), SIN = new Float32Array(FN / 2), HANN = new Float32Array(FN), REV = new Uint16Array(FN);
+for (let i = 0; i < FN; i++) {
+  if (i < FN / 2) { COS[i] = Math.cos(2 * Math.PI * i / FN); SIN[i] = -Math.sin(2 * Math.PI * i / FN); }
+  HANN[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / FN);
+  REV[i] = REV[i >> 1] >> 1 | (i & 1 ? FN / 2 : 0);
+}
+function fft(re, im) {
+  for (let i = 0; i < FN; i++) { const j = REV[i]; if (j > i) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; } }
+  for (let n = 2; n <= FN; n *= 2) for (let i = 0, h = n / 2, st = FN / n; i < FN; i += n) for (let j = 0; j < h; j++) {
+    const a = i + j, b = a + h, c = COS[j * st], s = SIN[j * st], r = re[b] * c - im[b] * s, m = re[b] * s + im[b] * c;
+    re[b] = re[a] - r; im[b] = im[a] - m; re[a] += r; im[a] += m;
+  }
+}
+const hz2midi = f => 69 + 12 * Math.log2(f / 440), midi2hz = p => 440 * 2 ** ((p - 69) / 12);
+
+// Spektrum var 10:e ms: starkaste topparna, plus en bild på tonskala
+const SLO = 50, SHI = 100, SPER = 3;
+function spectrum(buffer, t0, t1) {
+  const { x, sr } = mono(buffer, t0, t1), n = Math.max(0, Math.floor((x.length - 0.032 * sr) / (HOP * sr)));
+  const rows = (SHI - SLO) * SPER, img = new Float32Array(n * rows), peaks = [], re = new Float32Array(FN), im = new Float32Array(FN), mag = new Float32Array(FN / 2);
+  const at = Array.from({ length: rows }, (_, i) => midi2hz(SLO + i / SPER) * FN / sr);
+  for (let f = 0; f < n; f++) {
+    const s = Math.round((f * HOP + 0.0125) * sr) - FN / 2; let top = 0;
+    for (let i = 0; i < FN; i++) { re[i] = (x[s + i] || 0) * HANN[i]; im[i] = 0; }
+    fft(re, im);
+    for (let i = 0; i < FN / 2; i++) { mag[i] = Math.hypot(re[i], im[i]) * 4 / FN; top = Math.max(top, mag[i]); }
+    for (let i = 0; i < rows; i++) { const b = Math.floor(at[i]), u = at[i] - b; if (b + 1 < FN / 2) img[f * rows + i] = mag[b] * (1 - u) + mag[b + 1] * u; }
+    const pk = [];
+    for (let i = Math.floor(140 * FN / sr), e = Math.min(FN / 2 - 2, Math.floor(8000 * FN / sr)); i < e; i++) {
+      if (mag[i] <= mag[i - 1] || mag[i] < mag[i + 1] || mag[i] < top * 0.012 || mag[i] < 2e-4) continue;
+      const p = Math.log(mag[i - 1] + 1e-9), q = Math.log(mag[i] + 1e-9), r = Math.log(mag[i + 1] + 1e-9), d = (p - r) / 2 / (p - 2 * q + r);
+      pk.push([hz2midi((i + d) * sr / FN), mag[i]]);
+    }
+    peaks.push(pk);
+  }
+  return { x, sr, n, img, rows, peaks };
+}
+
+const HARM = Array.from({ length: 11 }, (_, h) => h ? 12 * Math.log2(h) : 0);
+function salience(sp) {
+  const { n, peaks } = sp, S = Array.from({ length: n }, () => new Float32Array(NB)), tops = [];
+  for (let f = 0; f < n; f++) {
+    for (const [p, a] of peaks[f]) for (let h = 1, w = Math.sqrt(a); h <= 10; h++, w *= 0.82) {
+      const c = (p - HARM[h] - PLO) / BIN;
+      for (let b = Math.max(0, Math.ceil(c - 2.5)); b <= Math.min(NB - 1, c + 2.5); b++) S[f][b] += w * Math.cos((b - c) / 2.5 * Math.PI / 2) ** 2;
+    }
+    let m = 0; for (const v of S[f]) m = Math.max(m, v); tops.push(m);
+  }
+  return { S, ref: [...tops].sort((p, q) => p - q)[Math.floor(n * 0.9)] || 1 };
+}
+function melody(sp, range) {
+  const { x, sr, n, peaks } = sp, { S, ref } = sp.sal ||= salience(sp);
+  const b0 = range ? (range[0] - PLO) / BIN : 0, b1 = range ? (range[1] - PLO) / BIN : NB;
+  // Följer den starkaste sammanhängande linjen genom hela frasen
+  let prev = new Float32Array(NB); const from = [];
+  for (let f = 0; f < n; f++) {
+    const cur = new Float32Array(NB), bk = new Uint8Array(NB); let bi = 0;
+    for (let b = 1; b < NB; b++) if (prev[b] > prev[bi]) bi = b;
+    for (let b = 0; b < NB; b++) {
+      let v = prev[bi] - 1, k = bi;
+      for (let j = Math.max(0, b - 4); j <= Math.min(NB - 1, b + 4); j++) { const z = prev[j] - Math.abs(j - b) * 0.02; if (z > v) { v = z; k = j; } }
+      cur[b] = v + (b >= b0 && b <= b1 ? S[f][b] / ref : -1); bk[b] = k;
+    }
+    from.push(bk); prev = cur;
+  }
+  const midi = new Float32Array(n).fill(NaN), db = new Float32Array(n).fill(-100), share = [];
+  let b = prev.indexOf(Math.max(...prev));
+  const path = new Uint8Array(n); for (let f = n - 1; f >= 0; f--) { path[f] = b; b = from[f][b]; }
+  const W = Math.round(sr * 0.03);
+  for (let f = 0; f < n; f++) {
+    const p0 = PLO + path[f] * BIN; let ws = 0, ps = 0, hit = 0, all = 0;
+    for (const [p, a] of peaks[f]) {
+      all += a * a;
+      for (let h = 1; h <= 10; h++) { const d = p - HARM[h] - p0; if (Math.abs(d) < 0.4) { ws += a; ps += a * d; hit += a * a; break; } }
+    }
+    if (!ws || S[f][path[f]] < ref * 0.3) continue;
+    midi[f] = p0 + ps / ws; share.push(hit / all);
+    // Melodins egen styrka i ett kort fönster, så att ansatser syns trots ackompanjemang
+    let e = 0; const s = Math.round((f * HOP + 0.0125) * sr - W / 2), f0 = midi2hz(midi[f]);
+    for (let h = 1; h <= 7 && h * f0 < sr / 2.2; h++) {
+      const c = 2 * Math.cos(2 * Math.PI * h * f0 / sr); let u = 0, v = 0;
+      for (let i = 0; i < W; i++) { const z = (x[s + i] || 0) * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / W)) + c * u - v; v = u; u = z; }
+      e += u * u + v * v - c * u * v;
+    }
+    db[f] = 10 * Math.log10(e / W / W + 1e-10);
+  }
+  const gate = [...db].sort((p, q) => p - q)[Math.floor(n * 0.95)] - 24;
+  for (let f = 0; f < n; f++) if (db[f] < gate) midi[f] = NaN;
+  return { midi, db, share: median(share), clear: 1 };
+}
+
+// Tonhöjd (YIN) och styrka var 10:e ms
+function track(buffer, t0, t1) {
+  const { x, sr } = mono(buffer, t0, t1), len = x.length;
   const W = Math.round(sr * 0.025), L = Math.ceil(sr / 140), lo = Math.floor(sr / 1700), n = Math.max(0, Math.floor((len - W - L) / (HOP * sr)));
   const midi = new Float32Array(n).fill(NaN), db = new Float32Array(n), dd = new Float32Array(L + 1);
   for (let f = 0; f < n; f++) {
@@ -487,18 +593,30 @@ function matchNotes(o, m) {
   let f = fit(best.rows);
   if (f.ok) { best.rows = pair(o, m, f.c, best.tr, f.slope).rows; f = fit(best.rows); }
   if (!f.hit.length) return null;
-  return { rows: best.rows, hit: f.hit, tr: best.tr, tempo: f.ok ? 1 / f.slope : null, off: median(f.hit.map(r => r[1].t - r[0].t)) };
+  return { score: best.score, rows: best.rows, hit: f.hit, tr: best.tr, tempo: f.ok ? 1 / f.slope : null, off: median(f.hit.map(r => r[1].t - r[0].t)) };
 }
 
 let result = null;
 function analyse() {
   result = null;
   if (takeB - takeA > 45) { result = { note: 'Analysen klarar fraser upp till 45 sekunder. Välj ett kortare A–B.' }; return showAnalysis(); }
-  const o = track(buf, takeA, takeB), m = track(take, 0, take.duration), on = toNotes(o), mn = toNotes(m), r = matchNotes(on, mn);
-  if (!on.length) result = { note: 'Hittar inga tydliga toner i originalet. Det händer lätt när flera instrument spelar samtidigt.' };
+  const sp = spectrum(buf, takeA, takeB), sp2 = spectrum(take, 0, take.duration), m = track(take, 0, take.duration), mn = toNotes(m);
+  let o = melody(sp), on = toNotes(o), r = null; const src = $('src').value, mix = src === 'mix' || src === 'auto' && o.share < 0.9;
+  if (mix && mn.length) {
+    // Leta melodin i ungefär det omfång du själv spelade, även en oktav upp eller ner
+    const lo = Math.min(...mn.map(n => n.p)) - 4, hi = Math.max(...mn.map(n => n.p)) + 4;
+    r = matchNotes(on, mn);
+    // Övertoner lurar lätt upp melodin en oktav, så annan oktav måste passa tydligt bättre
+    for (const t of [0, 12, -12]) {
+      const o2 = melody(sp, [lo + t, hi + t]), on2 = toNotes(o2), r2 = on2.length ? matchNotes(on2, mn) : null;
+      if (r2 && (!r || r2.score < r.score - (t ? 2 : 0))) { r = r2; o = o2; on = on2; }
+    }
+  } else if (!mix) { o = track(buf, takeA, takeB); on = toNotes(o); r = matchNotes(on, mn); }
+  if (!on.length) result = { note: 'Hittar ingen tydlig melodi i originalet.' };
   else if (!mn.length) result = { note: 'Hittar inga tydliga toner i din inspelning.' };
   else if (!r) result = { note: 'Kunde inte para ihop dina toner med originalets.' };
-  else result = { ...r, o, m, on, mn, note: o.clear < 0.6 ? 'Originalet innehåller troligen flera instrument, så dess tonhöjd är osäker.' : '' };
+  else result = { ...r, o, m, on, mn, note: mix ? 'Flera instrument i originalet. Appen följer den tydligaste melodin i ungefär ditt tonomfång. Kontrollera i bilden längre ner att linjen följer trumpeten.' : '' };
+  Object.assign(result, { sp, sp2, om: o, mm: m });
   showAnalysis();
 }
 
@@ -509,7 +627,7 @@ const sign = (v, u) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + ' ' + 
 function showAnalysis() {
   $('ana').hidden = !result; if (!result) return;
   const r = result, full = !!r.rows;
-  $('anote').textContent = r.note; $('abody').hidden = !full; if (!full) return;
+  $('anote').textContent = r.note; $('abody').hidden = !full; $('sbody').hidden = !r.sp; drawSpectra(); if (!full) return;
   const cents = r.hit.map(([o, m]) => (m.p - o.p - r.tr) * 100), right = cents.filter(c => Math.abs(c) < 60);
   const late = r.hit.map(([o, m]) => (m.t - o.t - r.off) * 1000);
   const tune = Math.round(median(right)), spread = Math.round(late.reduce((s, v) => s + Math.abs(v), 0) / late.length);
@@ -533,6 +651,35 @@ function showAnalysis() {
     return row;
   }));
   drawPitch();
+}
+
+// Allt ljud på en tonskala: ljusare betyder starkare, linjen är melodin som analysen följer
+function drawSpectra() {
+  if (!result?.sp) return;
+  const r = result, off = r.off || 0, len = takeB - takeA;
+  for (const [id, sp, tr, dt, col] of [['s1', r.sp, r.om, 0, '#e3b04b'], ['s2', r.sp2, r.mm, off, '#6fc3b2']]) {
+    const cv = $(id), q = devicePixelRatio || 1, w = cv.width = Math.max(1, cv.clientWidth * q), h = cv.height = Math.max(1, cv.clientHeight * q), g = cv.getContext('2d');
+    const left = 40 * q, X = t => left + t / len * (w - left), Y = p => h - (p - SLO) / (SHI - SLO) * h;
+    if (sp.n) {
+      let top = 1e-6; for (const v of sp.img) top = Math.max(top, v);
+      const pic = document.createElement('canvas'); pic.width = sp.n; pic.height = sp.rows;
+      const c = pic.getContext('2d'), im = c.createImageData(sp.n, sp.rows);
+      for (let f = 0; f < sp.n; f++) for (let i = 0; i < sp.rows; i++) {
+        const v = Math.max(0, 1 + 20 * Math.log10(sp.img[f * sp.rows + i] / top + 1e-9) / 48), k = ((sp.rows - 1 - i) * sp.n + f) * 4;
+        im.data[k] = 16 + 160 * v * v; im.data[k + 1] = 20 + 170 * v * v; im.data[k + 2] = 26 + 210 * v; im.data[k + 3] = 255;
+      }
+      c.putImageData(im, 0, 0);
+      g.save(); g.beginPath(); g.rect(left, 0, w - left, h); g.clip(); g.drawImage(pic, X(-dt), 0, sp.n * HOP / len * (w - left), h); g.restore();
+    }
+    g.font = `${12 * q}px system-ui`; g.textBaseline = 'middle'; g.fillStyle = '#a9b2bb';
+    for (let p = SLO + 4; p < SHI; p += 6) g.fillText(toneName(p), 4 * q, Y(p));
+    g.strokeStyle = col; g.lineWidth = 2 * q; g.beginPath(); let up = true, last = 0;
+    tr.midi.forEach((m, f) => {
+      const t = f * HOP - dt; if (isNaN(m) || t < 0 || t > len) { up = true; return; }
+      if (up || Math.abs(m - last) > 3) g.moveTo(X(t), Y(m)); else g.lineTo(X(t), Y(m)); up = false; last = m;
+    });
+    g.stroke();
+  }
 }
 
 // Tonhöjdskurvor överst, tonernas början och längd underst
@@ -595,10 +742,11 @@ $('only1').onclick = () => session(id => compare(id, 'orig'));
 $('only2').onclick = () => session(id => compare(id, 'mine'));
 $('stop').onclick = () => { run++; silence(); closeMic(); lock(false); setPhase('Stoppad'); progress(0); };
 $('names').onchange = showAnalysis;
+$('src').onchange = () => { if (take && !busy()) analyse(); };
 try { const v = localStorage.getItem('volym'); if (v !== null) $('vol').value = v; } catch {}
 $('vol').oninput = () => { setVolume(); try { localStorage.setItem('volym', $('vol').value); } catch {} };
 setVolume();
-addEventListener('resize', () => { redraw(); drawTakes(); drawPitch(); });
+addEventListener('resize', () => { redraw(); drawTakes(); drawPitch(); drawSpectra(); });
 </script>
 </body>
 </html>
